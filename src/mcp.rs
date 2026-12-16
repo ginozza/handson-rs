@@ -98,13 +98,146 @@ fn find_on_path(target: &str) -> Option<PathBuf> {
     None
 }
 
+fn find_in_app_paths(needle_low: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\0"
+        .encode_utf16()
+        .collect();
+    let needle_exe = if needle_low.ends_with(".exe") {
+        needle_low.to_string()
+    } else {
+        format!("{needle_low}.exe")
+    };
+
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut hkey = HKEY::default();
+        if unsafe { RegOpenKeyExW(root, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey) }.is_err() {
+            continue;
+        }
+        let mut idx = 0u32;
+        let mut partial: Option<String> = None;
+        loop {
+            let mut name_buf = [0u16; 260];
+            let mut name_len = name_buf.len() as u32;
+            let st = unsafe {
+                RegEnumKeyExW(
+                    hkey,
+                    idx,
+                    windows::core::PWSTR(name_buf.as_mut_ptr()),
+                    &mut name_len,
+                    None,
+                    windows::core::PWSTR::null(),
+                    None,
+                    None,
+                )
+            };
+            if st.is_err() {
+                break;
+            }
+            idx += 1;
+            let key_name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            let key_low = key_name.to_ascii_lowercase();
+            let is_exact = key_low == needle_exe || key_low == needle_low;
+            let is_partial = key_low.contains(needle_low);
+            if !is_exact && (!is_partial || partial.is_some()) {
+                continue;
+            }
+
+            let mut sub_w: Vec<u16> = key_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut app_key = HKEY::default();
+            if unsafe { RegOpenKeyExW(hkey, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut app_key) }.is_ok() {
+                let mut val_type = REG_VALUE_TYPE(0);
+                let mut val_buf = vec![0u8; 1024];
+                let mut val_len = val_buf.len() as u32;
+                if unsafe {
+                    RegQueryValueExW(
+                        app_key,
+                        PCWSTR::null(),
+                        None,
+                        Some(&mut val_type),
+                        Some(val_buf.as_mut_ptr()),
+                        Some(&mut val_len),
+                    )
+                }
+                .is_ok()
+                    && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+                    && val_len >= 2
+                {
+                    let u16_slice = unsafe {
+                        std::slice::from_raw_parts(val_buf.as_ptr() as *const u16, (val_len as usize) / 2)
+                    };
+                    let raw_path = String::from_utf16_lossy(u16_slice)
+                        .trim_end_matches('\0')
+                        .trim_matches('"')
+                        .to_string();
+                    if Path::new(&raw_path).is_file() {
+                        unsafe {
+                            let _ = RegCloseKey(app_key);
+                        }
+                        if is_exact {
+                            unsafe {
+                                let _ = RegCloseKey(hkey);
+                            }
+                            return Some(raw_path);
+                        }
+                        partial = Some(raw_path);
+                    }
+                }
+                unsafe {
+                    let _ = RegCloseKey(app_key);
+                }
+            }
+            let _ = &mut sub_w;
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if let Some(hit) = partial {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+fn find_uwp_app(needle_low: &str) -> Option<String> {
+    let escaped = needle_low.replace('\'', "''");
+    let script = format!(
+        "$q = '{escaped}'; $apps = Get-StartApps; \
+         $m = $apps | Where-Object {{ $_.Name.ToLowerInvariant() -eq $q }} | Select-Object -First 1; \
+         if (-not $m) {{ $m = $apps | Where-Object {{ $_.Name.ToLowerInvariant().Contains($q) }} | Select-Object -First 1 }}; \
+         if ($m) {{ Write-Output ('shell:AppsFolder\\' + $m.AppID) }}"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.starts_with("shell:AppsFolder\\") {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 pub fn resolve_launch_target(target: &str) -> Result<String, String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
         return Err("target cannot be empty".to_string());
     }
     let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("ms-") {
+    if low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("ms-")
+        || low.starts_with("shell:")
+    {
         return Ok(trimmed.to_string());
     }
     let direct = Path::new(trimmed);
@@ -114,6 +247,9 @@ pub fn resolve_launch_target(target: &str) -> Result<String, String> {
     if let Some(on_path) = find_on_path(trimmed) {
         return Ok(on_path.to_string_lossy().into_owned());
     }
+    if let Some(reg_hit) = find_in_app_paths(&low) {
+        return Ok(reg_hit);
+    }
     for env_key in ["APPDATA", "ProgramData"] {
         if let Some(base) = std::env::var_os(env_key) {
             let start_menu = PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs");
@@ -122,7 +258,32 @@ pub fn resolve_launch_target(target: &str) -> Result<String, String> {
             }
         }
     }
-    Err(format!("Application '{trimmed}' not found in PATH or Windows Start Menu"))
+    for env_key in ["USERPROFILE", "PUBLIC"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let desktop = PathBuf::from(base).join("Desktop");
+            if let Some(found) = find_in_dir_recursive(&desktop, &low, 2) {
+                return Ok(found.to_string_lossy().into_owned());
+            }
+        }
+    }
+    for env_key in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let root = if env_key == "LOCALAPPDATA" {
+                PathBuf::from(base).join("Programs")
+            } else {
+                PathBuf::from(base)
+            };
+            if let Some(found) = find_in_dir_recursive(&root, &low, 2) {
+                return Ok(found.to_string_lossy().into_owned());
+            }
+        }
+    }
+    if let Some(uwp) = find_uwp_app(&low) {
+        return Ok(uwp);
+    }
+    Err(format!(
+        "Application '{trimmed}' not found in PATH, App Paths, Start Menu, Desktop, Program Files, or AppsFolder"
+    ))
 }
 
 fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, String> {
@@ -199,10 +360,17 @@ fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, Str
                 .and_then(|v| v.as_str())
                 .ok_or("missing target")?;
             let resolved = resolve_launch_target(raw)?;
-            let child = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &resolved])
-                .spawn()
-                .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?;
+            let child = if resolved.starts_with("shell:AppsFolder\\") {
+                std::process::Command::new("explorer.exe")
+                    .arg(&resolved)
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?
+            } else {
+                std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &resolved])
+                    .spawn()
+                    .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?
+            };
             Ok(json!({"launched": raw, "resolved": resolved, "pid": child.id()}))
         }
         "control_status" => {
