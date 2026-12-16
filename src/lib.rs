@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod exec;
 pub mod input;
 pub mod mcp;
 pub mod recorder;

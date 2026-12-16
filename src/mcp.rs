@@ -45,6 +45,7 @@ fn tool_list() -> Value {
             {"name": "windows_list", "description": "List visible desktop windows."},
             {"name": "window_focus", "description": "Focus visible window matching title substring."},
             {"name": "launch_app", "description": "Launch an application or URL by name/path without waiting."},
+            {"name": "run_command", "description": "Run a shell command via cmd /C and capture exit code, stdout and stderr (64 KB cap, default 30 s timeout). interactive=true opens a visible console instead."},
             {"name": "control_status", "description": "Return cursor position and safety override status."},
             {"name": "control_reset", "description": "Reset safety override after user confirmation."}
         ]
@@ -372,6 +373,33 @@ fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, Str
                     .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?
             };
             Ok(json!({"launched": raw, "resolved": resolved, "pid": child.id()}))
+        }
+        "run_command" => {
+            use crate::exec::{run_command, spawn_interactive};
+            let command = args
+                .get("command")
+                .or_else(|| args.get("cmd"))
+                .and_then(|v| v.as_str())
+                .ok_or("missing command")?;
+            if command.trim().is_empty() {
+                return Err("missing command".to_string());
+            }
+            let cwd = args.get("cwd").and_then(|v| v.as_str());
+            if args.get("interactive").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let pid = spawn_interactive(command, cwd)?;
+                Ok(json!({"started": true, "interactive": true, "pid": pid, "command": command}))
+            } else {
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                let r = run_command(command, cwd, timeout_ms)?;
+                Ok(json!({
+                    "exit_code": r.exit_code,
+                    "stdout": r.stdout,
+                    "stderr": r.stderr,
+                    "timed_out": r.timed_out,
+                    "truncated": r.truncated,
+                    "duration_ms": r.duration_ms,
+                }))
+            }
         }
         "control_status" => {
             let pos = cursor_position().ok();
