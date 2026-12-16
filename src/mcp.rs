@@ -1,4 +1,5 @@
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -48,6 +49,80 @@ fn tool_list() -> Value {
             {"name": "control_reset", "description": "Reset safety override after user confirmation."}
         ]
     })
+}
+
+fn find_in_dir_recursive(dir: &Path, needle_low: &str, depth: usize) -> Option<PathBuf> {
+    if depth == 0 || !dir.is_dir() {
+        return None;
+    }
+    let mut partial: Option<PathBuf> = None;
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(hit) = find_in_dir_recursive(&p, needle_low, depth - 1) {
+                return Some(hit);
+            }
+            continue;
+        }
+        let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "lnk" | "url" | "exe" | "bat" | "cmd") {
+            continue;
+        }
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        if stem == needle_low {
+            return Some(p);
+        }
+        if partial.is_none() && stem.contains(needle_low) {
+            partial = Some(p);
+        }
+    }
+    partial
+}
+
+fn find_on_path(target: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let candidates = if target.contains('.') {
+        vec![target.to_string()]
+    } else {
+        vec![format!("{target}.exe"), format!("{target}.cmd"), format!("{target}.bat")]
+    };
+    for dir in std::env::split_paths(&path_var) {
+        for cand in &candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full);
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_launch_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("target cannot be empty".to_string());
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("ms-") {
+        return Ok(trimmed.to_string());
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_file() {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(on_path) = find_on_path(trimmed) {
+        return Ok(on_path.to_string_lossy().into_owned());
+    }
+    for env_key in ["APPDATA", "ProgramData"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            let start_menu = PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs");
+            if let Some(found) = find_in_dir_recursive(&start_menu, &low, 4) {
+                return Ok(found.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Err(format!("Application '{trimmed}' not found in PATH or Windows Start Menu"))
 }
 
 fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, String> {
@@ -117,21 +192,18 @@ fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, Str
             Ok(json!({"focused": w}))
         }
         "launch_app" => {
-            let target = args
+            let raw = args
                 .get("target")
                 .or_else(|| args.get("app"))
                 .or_else(|| args.get("command"))
                 .and_then(|v| v.as_str())
-                .ok_or("missing target")?
-                .trim();
-            if target.is_empty() {
-                return Err("target cannot be empty".to_string());
-            }
+                .ok_or("missing target")?;
+            let resolved = resolve_launch_target(raw)?;
             let child = std::process::Command::new("cmd")
-                .args(["/C", "start", "", target])
+                .args(["/C", "start", "", &resolved])
                 .spawn()
-                .map_err(|e| format!("Failed to launch '{target}': {e}"))?;
-            Ok(json!({"launched": target, "pid": child.id()}))
+                .map_err(|e| format!("Failed to launch '{resolved}': {e}"))?;
+            Ok(json!({"launched": raw, "resolved": resolved, "pid": child.id()}))
         }
         "control_status" => {
             let pos = cursor_position().ok();
@@ -236,4 +308,15 @@ pub fn run_stdio_server(guard: &SafetyGuard, logger: Option<&TrajectoryLogger>) 
         stdout.flush().ok();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_launch_target;
+
+    #[test]
+    fn resolves_urls_and_rejects_missing_apps_cleanly() {
+        assert_eq!(resolve_launch_target("https://example.com").unwrap(), "https://example.com");
+        assert!(resolve_launch_target("nonexistent_app_xyz_99999").is_err());
+    }
 }
