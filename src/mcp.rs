@@ -43,6 +43,7 @@ fn tool_list() -> Value {
             {"name": "hotkey", "description": "Press key combination (e.g. [\"ctrl\", \"c\"])."},
             {"name": "windows_list", "description": "List visible desktop windows."},
             {"name": "window_focus", "description": "Focus visible window matching title substring."},
+            {"name": "launch_app", "description": "Launch an application or URL by name/path without waiting."},
             {"name": "control_status", "description": "Return cursor position and safety override status."},
             {"name": "control_reset", "description": "Reset safety override after user confirmation."}
         ]
@@ -114,6 +115,23 @@ fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, Str
             let title = args.get("title").and_then(|v| v.as_str()).ok_or("missing title")?;
             let w = focus_window_by_title(title)?;
             Ok(json!({"focused": w}))
+        }
+        "launch_app" => {
+            let target = args
+                .get("target")
+                .or_else(|| args.get("app"))
+                .or_else(|| args.get("command"))
+                .and_then(|v| v.as_str())
+                .ok_or("missing target")?
+                .trim();
+            if target.is_empty() {
+                return Err("target cannot be empty".to_string());
+            }
+            let child = std::process::Command::new("cmd")
+                .args(["/C", "start", "", target])
+                .spawn()
+                .map_err(|e| format!("Failed to launch '{target}': {e}"))?;
+            Ok(json!({"launched": target, "pid": child.id()}))
         }
         "control_status" => {
             let pos = cursor_position().ok();
