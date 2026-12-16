@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod input;
 pub mod mcp;
+pub mod recorder;
 pub mod safety;
 pub mod screen;
 pub mod uia;

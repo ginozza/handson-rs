@@ -2,6 +2,7 @@ use std::env;
 use std::time::Instant;
 
 use handson_rs::mcp::run_stdio_server;
+use handson_rs::recorder::TrajectoryLogger;
 use handson_rs::safety::SafetyGuard;
 use handson_rs::screen::{capture_rgba, diff_frames, encode_png, virtual_screen_rect};
 use handson_rs::uia::inspect_foreground_uia;
@@ -69,7 +70,12 @@ fn main() {
     match args.get(1).map(|s| s.as_str()) {
         Some("serve") => {
             let guard = SafetyGuard::default();
-            if let Err(e) = run_stdio_server(&guard) {
+            let logger = args
+                .iter()
+                .position(|a| a == "--log")
+                .and_then(|i| args.get(i + 1))
+                .map(|p| TrajectoryLogger::new(p.into()).expect("failed to init trajectory logger"));
+            if let Err(e) = run_stdio_server(&guard, logger.as_ref()) {
                 eprintln!("MCP server error: {e}");
                 std::process::exit(1);
             }

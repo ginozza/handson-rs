@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::input::{cursor_position, hotkey, mouse_click, mouse_move, mouse_scroll, type_unicode};
+use crate::recorder::{now_ms, TrajectoryEvent, TrajectoryLogger};
 use crate::safety::SafetyGuard;
 use crate::screen::{capture_rgba, encode_png, virtual_screen_rect};
 use crate::uia::inspect_foreground_uia;
@@ -126,8 +127,8 @@ fn call_tool(name: &str, args: &Value, guard: &SafetyGuard) -> Result<Value, Str
     }
 }
 
-/// Serve JSON-RPC MCP over stdio.
-pub fn run_stdio_server(guard: &SafetyGuard) -> Result<(), String> {
+/// Serve JSON-RPC MCP over stdio, optionally recording every tool call to a JSONL trajectory log.
+pub fn run_stdio_server(guard: &SafetyGuard, logger: Option<&TrajectoryLogger>) -> Result<(), String> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     for line in stdin.lock().lines() {
@@ -170,7 +171,22 @@ pub fn run_stdio_server(guard: &SafetyGuard) -> Result<(), String> {
             "tools/call" => {
                 let name = req.params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match call_tool(name, &args, guard) {
+                let outcome = call_tool(name, &args, guard);
+                if let Some(log) = logger {
+                    let summary = match &outcome {
+                        Ok(v) => v.to_string(),
+                        Err(e) => e.clone(),
+                    };
+                    let _ = log.log(&TrajectoryEvent {
+                        ts_ms: now_ms(),
+                        tool: name.to_string(),
+                        args: args.clone(),
+                        ok: outcome.is_ok(),
+                        result_summary: summary.chars().take(240).collect(),
+                        safety_tripped: guard.is_tripped(),
+                    });
+                }
+                match outcome {
                     Ok(val) => RpcResponse {
                         jsonrpc: "2.0",
                         id: req.id,
