@@ -13,6 +13,7 @@ fn print_usage() {
         "handson-rs {} — Fast Rust desktop & audio engine for Beacon/FMI\n\
          Usage:\n\
            handson-rs serve              Run stdio MCP JSON-RPC server\n\
+           handson-rs audio-pipe [ms]    Stream 16 kHz mono f32 PCM blocks to stdout\n\
            handson-rs bench [iters]      Benchmark raw capture, diff, UIA & windows\n\
            handson-rs uia [max_nodes]    Dump focused window UI Automation elements\n\
            handson-rs windows            List visible desktop windows\n\
@@ -77,6 +78,14 @@ fn main() {
                 .map(|p| TrajectoryLogger::new(p.into()).expect("failed to init trajectory logger"));
             if let Err(e) = run_stdio_server(&guard, logger.as_ref()) {
                 eprintln!("MCP server error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some("audio-pipe") => {
+            let block_ms = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100);
+            let stdout = std::io::stdout();
+            if let Err(e) = handson_rs::audio::pipe_default_mic(stdout.lock(), block_ms) {
+                eprintln!("audio-pipe error: {e}");
                 std::process::exit(1);
             }
         }
